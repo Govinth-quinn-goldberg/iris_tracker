@@ -1635,7 +1635,7 @@ def main():
     print("  Keyboard Shortcuts (Fallback):")
     print("    P                 --> Return to Mode A: Preview Only (Safe)")
     print("    D                 --> Toggle Extended Debug HUD")
-    print("    Z                 --> Toggle Fixed-Quadrant Desktop Zoom")
+    print("    Z / + / -         --> Toggle Quadrant Zoom / Switch Level 1 <-> Level 2")
     print("    ESC / Q           --> Exit Safely")
     print("=" * 70 + "\n")
 
@@ -2185,7 +2185,7 @@ def main():
             hud_lines.append(
                 f"Zoom: {z_stat['state']} ({z_stat['zoom_factor']:.1f}x) | Region: R{z_stat['region_id']} ({z_stat['region_name']})"
             )
-            hud_lines.append("Shortcuts: C/3bl=Calib  B/4bl=Test  F/5bl=Full  V/6bl=Verify  P=Preview  Z=Zoom  Q=Quit")
+            hud_lines.append("Shortcuts: C/3bl=Calib  B/4bl=Test  F/5bl=Full  V/6bl=Verify  P=Preview  Z=Zoom  +/-=Level  Q=Quit")
 
             if mode == "confirm_full_control":
                 elapsed_confirm = time.monotonic() - confirm_fc_start_t
@@ -2395,6 +2395,12 @@ def main():
 
             elif key == ord("z") and mode in ("preview", "cursor_test", "full_control"):
                 zoom_manager.toggle_zoom()
+
+            elif key in (ord("+"), ord("=")) and mode in ("preview", "cursor_test", "full_control"):
+                zoom_manager.zoom_in(cursor.pos_x, cursor.pos_y)
+
+            elif key in (ord("-"), ord("_")) and mode in ("preview", "cursor_test", "full_control"):
+                zoom_manager.zoom_out()
 
             elif key == 32 and mode == "calibration":
                 if cal_index < len(cal_targets_px) and not cal_collecting:

@@ -35,11 +35,15 @@ REGION_NAMES = {
 
 # Zoom States
 STATE_NORMAL = "NORMAL"
-STATE_ZOOM_ACTIVE = "ZOOM_ACTIVE"
-STATE_ZOOM_EXIT = "ZOOM_EXIT"
+STATE_ZOOM_LEVEL_1 = "ZOOM_LEVEL_1"
+STATE_ZOOM_LEVEL_2 = "ZOOM_LEVEL_2"
+STATE_EXIT = "EXIT"
 
-# Fixed 2.0x magnification maps a (W/2 x H/2) quadrant to the full (W x H) monitor
-QUADRANT_ZOOM_FACTOR = 2.0
+# Two predefined zoom levels:
+#   Level 1 (2.0x): Exactly 1/4 of the screen (full quadrant)
+#   Level 2 (3.0x): Enhanced sub-quadrant zoom clamped inside the locked quadrant
+ZOOM_LEVEL_1_FACTOR = 2.0
+ZOOM_LEVEL_2_FACTOR = 3.0
 
 
 class RegionDetector:
@@ -67,17 +71,22 @@ class RegionDetector:
         self.screen_w = max(1, int(screen_w))
         self.screen_h = max(1, int(screen_h))
 
-    def get_quadrant_origin(self, region_id):
-        """Return the top-left desktop (xOffset, yOffset) for the given quadrant."""
+    def get_quadrant_bounds(self, region_id):
+        """Return (x0, y0, x1, y1) desktop pixel bounds for the given quadrant."""
         mid_x = self.screen_w // 2
         mid_y = self.screen_h // 2
         if region_id == REGION_TOP_LEFT:
-            return (0, 0)
+            return (0, 0, mid_x, mid_y)
         if region_id == REGION_TOP_RIGHT:
-            return (mid_x, 0)
+            return (mid_x, 0, self.screen_w, mid_y)
         if region_id == REGION_BOTTOM_LEFT:
-            return (0, mid_y)
-        return (mid_x, mid_y)
+            return (0, mid_y, mid_x, self.screen_h)
+        return (mid_x, mid_y, self.screen_w, self.screen_h)
+
+    def get_quadrant_origin(self, region_id):
+        """Return the top-left desktop (xOffset, yOffset) for the given quadrant."""
+        x0, y0, _, _ = self.get_quadrant_bounds(region_id)
+        return (x0, y0)
 
     def _classify_with_hysteresis(self, x, y):
         mid_x = self.screen_w * 0.5
@@ -183,7 +192,8 @@ class WindowsMagnifierController:
 
 class RegionZoomManager:
     """
-    Manages fixed-quadrant desktop zoom states (NORMAL, ZOOM_ACTIVE, ZOOM_EXIT)
+    Manages two-level fixed-quadrant desktop zoom states:
+      NORMAL -> ZOOM_LEVEL_1 (2.0x full quadrant) <-> ZOOM_LEVEL_2 (3.0x enhanced) -> EXIT -> NORMAL
     and maps gaze coordinates between the magnified monitor and actual desktop.
     """
 
@@ -195,8 +205,11 @@ class RegionZoomManager:
         self.state = STATE_NORMAL
         self.locked_region = None
         self.locked_offset = (0, 0)
-        self.zoom_factor = QUADRANT_ZOOM_FACTOR
+        self.zoom_factor = ZOOM_LEVEL_1_FACTOR
         self._last_transition_t = 0.0
+
+    def is_zoom_active(self):
+        return self.state in (STATE_ZOOM_LEVEL_1, STATE_ZOOM_LEVEL_2)
 
     def update_resolution(self, screen_w, screen_h):
         self.detector.update_resolution(screen_w, screen_h)
@@ -204,7 +217,7 @@ class RegionZoomManager:
     def update_region(self, cursor_x, cursor_y, screen_w, screen_h):
         """
         Update detected quadrant ONLY when in NORMAL state.
-        While ZOOM_ACTIVE, eye movement never changes the locked quadrant.
+        While zoom is active, eye movement never changes the locked quadrant.
         """
         if screen_w != self.detector.screen_w or screen_h != self.detector.screen_h:
             self.detector.update_resolution(screen_w, screen_h)
@@ -212,23 +225,50 @@ class RegionZoomManager:
         if self.state == STATE_NORMAL and cursor_x is not None and cursor_y is not None:
             self.detector.update(cursor_x, cursor_y)
 
+    def _compute_level2_offset(self, region_id, center_x, center_y):
+        """
+        Compute Level 2 (ox, oy) centered around (center_x, center_y) and clamped
+        strictly inside the locked quadrant bounds.
+        """
+        qx0, qy0, qx1, qy1 = self.detector.get_quadrant_bounds(region_id)
+        src_w = self.detector.screen_w / ZOOM_LEVEL_2_FACTOR
+        src_h = self.detector.screen_h / ZOOM_LEVEL_2_FACTOR
+
+        if center_x is None or center_y is None:
+            cx = (qx0 + qx1) * 0.5
+            cy = (qy0 + qy1) * 0.5
+        else:
+            cx = float(np.clip(center_x, qx0, qx1))
+            cy = float(np.clip(center_y, qy0, qy1))
+
+        ox = int(round(cx - src_w * 0.5))
+        oy = int(round(cy - src_h * 0.5))
+
+        max_ox = max(qx0, int(round(qx1 - src_w)))
+        max_oy = max(qy0, int(round(qy1 - src_h)))
+
+        ox = max(qx0, min(ox, max_ox))
+        oy = max(qy0, min(oy, max_oy))
+        return (ox, oy)
+
     def toggle_zoom(self):
         """
         Command-based zoom toggle (triggered by 'Z'):
-          - NORMAL      -> ZOOM_ACTIVE (locks current quadrant & magnifies 2.0x)
-          - ZOOM_ACTIVE -> ZOOM_EXIT -> NORMAL (restores 1.0x desktop)
+          - NORMAL -> ZOOM_LEVEL_1 (always resets to Level 1 on entry)
+          - ZOOM_LEVEL_1 / ZOOM_LEVEL_2 -> EXIT -> NORMAL
         """
         if self.state == STATE_NORMAL:
             region_id = self.detector.current_region
             ox, oy = self.detector.get_quadrant_origin(region_id)
-            if self.magnifier.apply_fullscreen_zoom(self.zoom_factor, ox, oy):
+            if self.magnifier.apply_fullscreen_zoom(ZOOM_LEVEL_1_FACTOR, ox, oy):
                 self.locked_region = region_id
                 self.locked_offset = (ox, oy)
-                self.state = STATE_ZOOM_ACTIVE
+                self.zoom_factor = ZOOM_LEVEL_1_FACTOR
+                self.state = STATE_ZOOM_LEVEL_1
                 self._last_transition_t = time.monotonic()
                 print(
-                    f"  [ZOOM] ZOOM_ACTIVE -> Locked Region R{region_id} "
-                    f"({REGION_NAMES[region_id]}) at ({ox}, {oy}), {self.zoom_factor:.1f}x"
+                    f"  [ZOOM] ZOOM_LEVEL_1 -> Locked Region R{region_id} "
+                    f"({REGION_NAMES[region_id]}) at ({ox}, {oy}), {ZOOM_LEVEL_1_FACTOR:.1f}x"
                 )
                 return True
             print("  [ZOOM WARNING] Windows Magnification API failed to activate.")
@@ -237,30 +277,70 @@ class RegionZoomManager:
         self.exit_zoom()
         return False
 
+    def zoom_in(self, cursor_x=None, cursor_y=None):
+        """
+        Switch from ZOOM_LEVEL_1 to ZOOM_LEVEL_2 ('+' / '=' key).
+        Only works when zoom mode is active; no-op at ZOOM_LEVEL_2 or NORMAL.
+        """
+        if self.state != STATE_ZOOM_LEVEL_1 or self.locked_region is None:
+            return False
+
+        ox, oy = self._compute_level2_offset(self.locked_region, cursor_x, cursor_y)
+        if self.magnifier.apply_fullscreen_zoom(ZOOM_LEVEL_2_FACTOR, ox, oy):
+            self.locked_offset = (ox, oy)
+            self.zoom_factor = ZOOM_LEVEL_2_FACTOR
+            self.state = STATE_ZOOM_LEVEL_2
+            self._last_transition_t = time.monotonic()
+            print(
+                f"  [ZOOM] ZOOM_LEVEL_2 -> Enhanced zoom on R{self.locked_region} "
+                f"({REGION_NAMES[self.locked_region]}) at ({ox}, {oy}), {ZOOM_LEVEL_2_FACTOR:.1f}x"
+            )
+            return True
+        return False
+
+    def zoom_out(self):
+        """
+        Switch from ZOOM_LEVEL_2 back to ZOOM_LEVEL_1 ('-' / '_' key).
+        Only works when zoom mode is active; no-op at ZOOM_LEVEL_1 or NORMAL.
+        """
+        if self.state != STATE_ZOOM_LEVEL_2 or self.locked_region is None:
+            return False
+
+        ox, oy = self.detector.get_quadrant_origin(self.locked_region)
+        if self.magnifier.apply_fullscreen_zoom(ZOOM_LEVEL_1_FACTOR, ox, oy):
+            self.locked_offset = (ox, oy)
+            self.zoom_factor = ZOOM_LEVEL_1_FACTOR
+            self.state = STATE_ZOOM_LEVEL_1
+            self._last_transition_t = time.monotonic()
+            print(
+                f"  [ZOOM] ZOOM_LEVEL_1 -> Returned to quadrant view on R{self.locked_region} "
+                f"({REGION_NAMES[self.locked_region]}) at ({ox}, {oy}), {ZOOM_LEVEL_1_FACTOR:.1f}x"
+            )
+            return True
+        return False
+
     def exit_zoom(self):
-        """Transition through ZOOM_EXIT to restore the normal desktop and mapping."""
+        """Transition through EXIT to restore the normal desktop and mapping."""
         if self.state == STATE_NORMAL:
             return
-        self.state = STATE_ZOOM_EXIT
+        self.state = STATE_EXIT
         self.magnifier.reset_and_uninitialize()
         self.locked_region = None
         self.locked_offset = (0, 0)
+        self.zoom_factor = ZOOM_LEVEL_1_FACTOR
         self.state = STATE_NORMAL
         self._last_transition_t = time.monotonic()
-        print("  [ZOOM] ZOOM_EXIT -> Restored NORMAL desktop view.")
+        print("  [ZOOM] EXIT -> Restored NORMAL desktop view.")
 
     def map_gaze_to_desktop(self, gaze_x, gaze_y):
         """
         Map calibrated monitor gaze coordinates (gaze_x, gaze_y) to actual
         desktop coordinates.
-          - NORMAL: returns (gaze_x, gaze_y) unchanged.
-          - ZOOM_ACTIVE: maps physical monitor [0..W, 0..H] into the locked
-            quadrant [ox..ox+W/2, oy..oy+H/2].
         """
         if gaze_x is None or gaze_y is None:
             return gaze_x, gaze_y
 
-        if self.state != STATE_ZOOM_ACTIVE:
+        if not self.is_zoom_active():
             return gaze_x, gaze_y
 
         ox, oy = self.locked_offset
@@ -275,7 +355,7 @@ class RegionZoomManager:
         return desktop_x, desktop_y
 
     def is_click_suppressed(self):
-        """Prevent accidental clicks immediately after entering or exiting zoom."""
+        """Prevent accidental clicks immediately after entering, switching, or exiting zoom."""
         return (time.monotonic() - self._last_transition_t) < self.click_cooldown_sec
 
     def stop(self):
@@ -286,13 +366,13 @@ class RegionZoomManager:
     def get_status(self):
         active_id = (
             self.locked_region
-            if self.state == STATE_ZOOM_ACTIVE and self.locked_region is not None
+            if self.is_zoom_active() and self.locked_region is not None
             else self.detector.current_region
         )
         return {
             "state": self.state,
             "region_id": active_id,
             "region_name": REGION_NAMES.get(active_id, f"R{active_id}"),
-            "zoom_factor": self.zoom_factor if self.state == STATE_ZOOM_ACTIVE else 1.0,
+            "zoom_factor": self.zoom_factor if self.is_zoom_active() else 1.0,
             "offset": self.locked_offset,
         }
