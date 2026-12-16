@@ -37,6 +37,11 @@ import mediapipe as mp
 import numpy as np
 import pyautogui
 
+try:
+    from region_zoom import RegionZoomManager
+except ImportError:
+    from eye_tracker.region_zoom import RegionZoomManager
+
 
 # ╔══════════════════════════════════════════════════════════════════════════╗
 # ║                             CONFIGURATION                                ║
@@ -1309,6 +1314,12 @@ def draw_mini_display_map(frame, screen_w, screen_h, raw_x, raw_y, filt_x, filt_
 
     cv2.rectangle(frame, (x1, y1), (x2, y2), (10, 10, 10), -1)
 
+    # Quadrant dividers for 4-region zoom reference
+    mid_mx = (x1 + x2) // 2
+    mid_my = (y1 + y2) // 2
+    cv2.line(frame, (mid_mx, y1), (mid_mx, y2), (45, 55, 65), 1)
+    cv2.line(frame, (x1, mid_my), (x2, mid_my), (45, 55, 65), 1)
+
     for fx, fy in CALIBRATION_TARGETS:
         tx = int(x1 + fx * map_w)
         ty = int(y1 + fy * map_h)
@@ -1550,6 +1561,8 @@ def main():
     wink_detector = WinkDetector()
     blink_cmd_detector = BlinkCommandDetector()
     cursor = CursorController(screen_w, screen_h, speed_scale=CURSOR_SPEED_SCALE)
+    zoom_manager = RegionZoomManager(screen_w, screen_h)
+    last_res_check_t = time.monotonic()
 
     confirm_fc_start_t = 0.0
 
@@ -1622,6 +1635,7 @@ def main():
     print("  Keyboard Shortcuts (Fallback):")
     print("    P                 --> Return to Mode A: Preview Only (Safe)")
     print("    D                 --> Toggle Extended Debug HUD")
+    print("    Z                 --> Toggle Fixed-Quadrant Desktop Zoom")
     print("    ESC / Q           --> Exit Safely")
     print("=" * 70 + "\n")
 
@@ -1814,6 +1828,7 @@ def main():
 
             # --- SUB-MODE: 9-Point Calibration Verification & Center Hold (Key 'V') ---
             if mode == "verify_mode":
+                zoom_manager.exit_zoom()
                 if not verify_win_open:
                     cv2.namedWindow(VERIFY_WINDOW, cv2.WINDOW_NORMAL)
                     cv2.setWindowProperty(VERIFY_WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
@@ -1865,6 +1880,7 @@ def main():
 
             # --- SUB-MODE: 9-Point Calibration ---
             elif mode == "calibration":
+                zoom_manager.exit_zoom()
                 if verify_win_open:
                     cv2.destroyWindow(VERIFY_WINDOW)
                     verify_win_open = False
@@ -1956,6 +1972,7 @@ def main():
 
             # --- SUB-MODE: Hands-Free Full Control Confirmation ---
             elif mode == "confirm_full_control":
+                zoom_manager.exit_zoom()
                 if calib_win_open:
                     cv2.destroyWindow(CALIB_WINDOW)
                     calib_win_open = False
@@ -1986,10 +2003,25 @@ def main():
                     cv2.destroyWindow(VERIFY_WINDOW)
                     verify_win_open = False
 
-                # Move cursor with speed scaling
+                # Periodically check for screen resolution changes (every 2s)
+                now_res_t = time.monotonic()
+                if (now_res_t - last_res_check_t) >= 2.0:
+                    last_res_check_t = now_res_t
+                    new_w, new_h = pyautogui.size()
+                    if new_w != screen_w or new_h != screen_h:
+                        screen_w, screen_h = new_w, new_h
+                        cursor.screen_w, cursor.screen_h = screen_w, screen_h
+                        gaze_filter.screen_w, gaze_filter.screen_h = screen_w, screen_h
+                        zoom_manager.update_resolution(screen_w, screen_h)
+
+                # Move cursor with speed scaling (mapped to locked quadrant when ZOOM_ACTIVE)
                 if filt_pred_x is not None:
                     allow_mouse_move = (mode in ("cursor_test", "full_control"))
-                    cursor.update(filt_pred_x, filt_pred_y, move_mouse=allow_mouse_move)
+                    target_x, target_y = zoom_manager.map_gaze_to_desktop(filt_pred_x, filt_pred_y)
+                    cursor.update(target_x, target_y, move_mouse=allow_mouse_move)
+
+                # Update detected quadrant only in NORMAL state (never changes while ZOOM_ACTIVE)
+                zoom_manager.update_region(cursor.pos_x, cursor.pos_y, screen_w, screen_h)
 
                 detected_gesture = None
                 if left_ear is not None and right_ear is not None and not face_is_lost:
@@ -2004,26 +2036,34 @@ def main():
                         active_wink_label = "GESTURE: LEFT WINK --> (Left Click)"
                         active_wink_expiry = now_t + 1.2
                         if mode == "full_control":
-                            try:
-                                pyautogui.click(button="left", _pause=False)
-                                print(
-                                    f"  [ACTION] Left Wink --> Left Click executed "
-                                    f"(EAR: L={left_ear:.3f}, R={right_ear:.3f} | Base: L={wink_detector.baseline_left:.3f}, R={wink_detector.baseline_right:.3f})"
-                                )
-                            except pyautogui.FailSafeException:
-                                raise
+                            if zoom_manager.is_click_suppressed():
+                                active_wink_label = "CLICK SUPPRESSED (Region Transition)"
+                                print("  [SAFETY] Left click suppressed during region/zoom transition.")
+                            else:
+                                try:
+                                    pyautogui.click(button="left", _pause=False)
+                                    print(
+                                        f"  [ACTION] Left Wink --> Left Click executed "
+                                        f"(EAR: L={left_ear:.3f}, R={right_ear:.3f} | Base: L={wink_detector.baseline_left:.3f}, R={wink_detector.baseline_right:.3f})"
+                                    )
+                                except pyautogui.FailSafeException:
+                                    raise
                     elif detected_gesture == "right_wink":
                         active_wink_label = "GESTURE: RIGHT WINK --> (Right Click)"
                         active_wink_expiry = now_t + 1.2
                         if mode == "full_control":
-                            try:
-                                pyautogui.click(button="right", _pause=False)
-                                print(
-                                    f"  [ACTION] Right Wink --> Right Click executed "
-                                    f"(EAR: L={left_ear:.3f}, R={right_ear:.3f} | Base: L={wink_detector.baseline_left:.3f}, R={wink_detector.baseline_right:.3f})"
-                                )
-                            except pyautogui.FailSafeException:
-                                raise
+                            if zoom_manager.is_click_suppressed():
+                                active_wink_label = "CLICK SUPPRESSED (Region Transition)"
+                                print("  [SAFETY] Right click suppressed during region/zoom transition.")
+                            else:
+                                try:
+                                    pyautogui.click(button="right", _pause=False)
+                                    print(
+                                        f"  [ACTION] Right Wink --> Right Click executed "
+                                        f"(EAR: L={left_ear:.3f}, R={right_ear:.3f} | Base: L={wink_detector.baseline_left:.3f}, R={wink_detector.baseline_right:.3f})"
+                                    )
+                                except pyautogui.FailSafeException:
+                                    raise
 
             # ── 6. Render Camera Preview, Mini Map & HUD ────────────
             t_draw_start = time.perf_counter()
@@ -2141,7 +2181,11 @@ def main():
             if time.monotonic() < active_wink_expiry:
                 hud_lines.append(active_wink_label)
 
-            hud_lines.append("Shortcuts: C/3bl=Calib  B/4bl=Test  F/5bl=Full  V/6bl=Verify  P=Preview  Q=Quit")
+            z_stat = zoom_manager.get_status()
+            hud_lines.append(
+                f"Zoom: {z_stat['state']} ({z_stat['zoom_factor']:.1f}x) | Region: R{z_stat['region_id']} ({z_stat['region_name']})"
+            )
+            hud_lines.append("Shortcuts: C/3bl=Calib  B/4bl=Test  F/5bl=Full  V/6bl=Verify  P=Preview  Z=Zoom  Q=Quit")
 
             if mode == "confirm_full_control":
                 elapsed_confirm = time.monotonic() - confirm_fc_start_t
@@ -2349,6 +2393,9 @@ def main():
                 mode = "preview"
                 print("  [SAFETY] Full Control confirmation cancelled by key press.")
 
+            elif key == ord("z") and mode in ("preview", "cursor_test", "full_control"):
+                zoom_manager.toggle_zoom()
+
             elif key == 32 and mode == "calibration":
                 if cal_index < len(cal_targets_px) and not cal_collecting:
                     cal_collecting = True
@@ -2363,13 +2410,16 @@ def main():
     finally:
         print("[SHUTDOWN] Releasing camera, landmarker, and window resources...")
         try:
+            zoom_manager.stop()
+        except Exception:
+            pass
+        try:
             landmarker.close()
         except Exception:
             pass
         camera.release()
         cv2.destroyAllWindows()
         print("[SHUTDOWN] Cleanup complete.")
-
 
 if __name__ == "__main__":
     main()
